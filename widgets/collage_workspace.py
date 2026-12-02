@@ -184,6 +184,7 @@ class CollageWorkspace(QWidget):
         self._settings.background = QColor(s.get("background", "#ffffff"))
         self._root = node_from_dict(data["tree"])
         self._invalidate_layout()
+        self._push_undo()
         self.tree_changed.emit()
 
     # ===================================================================
@@ -361,9 +362,11 @@ class CollageWorkspace(QWidget):
         if pixmap is None or pixmap.isNull():
             return
 
+        painter.save()
+        painter.setClipRect(rect)
+
         # Apply rotation if needed
         if img_state.rotation != 0:
-            transform = painter.transform()
             cx = rect.center().x()
             cy = rect.center().y()
             painter.translate(cx, cy)
@@ -389,13 +392,8 @@ class CollageWorkspace(QWidget):
 
         target = QRectF(offset_x, offset_y, disp_w, disp_h)
 
-        painter.save()
-        painter.setClipRect(rect)
         painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
         painter.restore()
-
-        if img_state.rotation != 0:
-            painter.setTransform(painter.transform().inverted()[0])
 
     # ===================================================================
     # Mouse events
@@ -482,6 +480,7 @@ class CollageWorkspace(QWidget):
             new_image.pan_x, new_image.pan_y, new_image, cw, ch)
         self._root = update_leaf_image(self._root, leaf.id, new_image)
         self._invalidate_layout()
+        self._push_undo()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -565,6 +564,7 @@ class CollageWorkspace(QWidget):
             self._root = update_leaf_image(self._root, leaf.id, img)
 
         self._invalidate_layout()
+        self._push_undo()
         self.tree_changed.emit()
 
     # ===================================================================
@@ -605,6 +605,7 @@ class CollageWorkspace(QWidget):
         self._root = update_leaf_image(
             self._root, cell.node_id, ImageState(path=path))
         self._invalidate_layout()
+        self._push_undo()
         self.tree_changed.emit()
         event.acceptProposedAction()
 
@@ -949,7 +950,15 @@ class CollageWorkspace(QWidget):
                 img = ImageOps.exif_transpose(img)
                 if leaf.image.rotation:
                     img = img.rotate(-leaf.image.rotation, expand=True)
-                img = img.convert("RGBA" if transparent else "RGB")
+                img = img.convert("RGBA")
+                if not transparent:
+                    background = PILImage.new(
+                        "RGBA", img.size,
+                        (bg.red(), bg.green(), bg.blue(), 255),
+                    )
+                    img = PILImage.alpha_composite(
+                        background, img
+                    ).convert("RGB")
             except Exception as exc:
                 print(f"[export] cannot open {leaf.image.path}: {exc}")
                 continue
@@ -975,7 +984,7 @@ class CollageWorkspace(QWidget):
             if src_w > 0 and src_h > 0:
                 crop = img.crop((src_x, src_y, src_x + src_w, src_y + src_h))
                 if transparent:
-                    out.paste(crop, (dst_x, dst_y), mask=crop.split()[3])
+                    out.alpha_composite(crop, (dst_x, dst_y))
                 else:
                     out.paste(crop, (dst_x, dst_y))
 
