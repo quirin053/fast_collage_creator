@@ -13,7 +13,7 @@ Fast Collage Creator is a Python application for quickly generating image collag
 ## Running Instructions
 
 1. **Install dependencies:**
-   - Make sure you have Python 3.8+ installed.
+   - Make sure you have Python 3.9+ installed.
    - Install required packages:
      ```bash
      pip install -r requirements.txt

@@ -28,6 +28,15 @@ from widgets.export_dialog import ExportDialog
 from widgets.settings_bar import SettingsBar
 
 
+# Export dialog names -> Pillow's TIFF compression names
+_TIFF_COMPRESSION = {
+    "none": None,
+    "lzw": "tiff_lzw",
+    "deflate": "tiff_adobe_deflate",
+    "packbits": "packbits",
+}
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -148,7 +157,7 @@ class MainWindow(QMainWindow):
             self._project_dir = str(Path(path).parent)
             self._record_project_dir(self._project_dir)
             self._update_title()
-        except (OSError, KeyError, ValueError) as exc:
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
             QMessageBox.critical(self, "Load Failed", str(exc))
 
     def _export(self) -> None:
@@ -209,10 +218,8 @@ class MainWindow(QMainWindow):
                          quality=p["quality"],
                          lossless=p["lossless"])
             elif fmt == "TIFF":
-                compression = p["compression"]
                 img.save(path, "TIFF",
-                         compression=None if compression == "none" else compression,
-                         )
+                         compression=_TIFF_COMPRESSION[p["compression"]])
             elif fmt == "JPEG XL":
                 try:
                     save_kwargs = {"quality": p["quality"]}
@@ -226,11 +233,17 @@ class MainWindow(QMainWindow):
             else:
                 img.save(path)
 
-            QMessageBox.information(
-                self, "Export Complete",
-                f"Saved to:\n{path}\n"
-                f"Size: {img.width} × {img.height} px",
-            )
+            message = (f"Saved to:\n{path}\n"
+                       f"Size: {img.width} × {img.height} px")
+            missing = list(dict.fromkeys(self._workspace.export_errors))
+            if missing:
+                QMessageBox.warning(
+                    self, "Export Incomplete",
+                    f"{message}\n\nThese images could not be read and are "
+                    "missing from the export:\n" + "\n".join(missing),
+                )
+            else:
+                QMessageBox.information(self, "Export Complete", message)
         except OSError as exc:
             QMessageBox.critical(self, "Export Failed", str(exc))
 

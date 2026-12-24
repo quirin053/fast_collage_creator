@@ -11,7 +11,7 @@ a = Analysis(
     ["main.py"],
     pathex=["."],
     binaries=jxl_binaries,
-    datas=jxl_datas,
+    datas=[*jxl_datas, ("icons/icon.ico", "icons"), ("icons/icon.icns", "icons")],
     hiddenimports=[
         "pillow_jxl",
         *jxl_hidden,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -35,7 +36,7 @@ from models.bsp_tree import (
     remove_leaf, rotate_split, split_leaf, try_merge_borders,
     update_leaf_image,
 )
-from utils.image_utils import thumbnail_cache
+from utils.image_utils import resize_visible, thumbnail_cache
 from widgets.settings_bar import CanvasSettings
 
 # -----------------------------------------------------------------------
@@ -46,6 +47,7 @@ ALIGN_TOL = 2         # pixels – tolerance for grouping co-linear borders
 SNAP_TOL = 6          # pixels – tolerance for snap/unify preview during drag
 MAX_UNDO = 50         # maximum undo steps
 THUMB_MAX = 1024      # max dimension for in-canvas preview thumbnails
+UNDO_MERGE_SECS = 0.6 # wheel ticks closer together than this share one undo step
 
 
 # -----------------------------------------------------------------------
@@ -115,7 +117,12 @@ class CollageWorkspace(QWidget):
         # Undo stack (stores serialised trees)
         self._undo_stack: list[dict] = []
         self._redo_stack: list[dict] = []
+        self._undo_merge_key: Optional[str] = None
+        self._undo_merge_time: float = 0.0
         self._push_undo()   # save initial state
+
+        # Paths that could not be read during the last export_image() call
+        self.export_errors: list[str] = []
 
         # Background fill
         self.setAutoFillBackground(True)
@@ -134,6 +141,7 @@ class CollageWorkspace(QWidget):
     def undo(self) -> None:
         if len(self._undo_stack) < 2:
             return
+        self._undo_merge_key = None
         self._redo_stack.append(self._undo_stack.pop())
         self._root = node_from_dict(copy.deepcopy(self._undo_stack[-1]))
         self._invalidate_layout()
@@ -142,6 +150,7 @@ class CollageWorkspace(QWidget):
     def redo(self) -> None:
         if not self._redo_stack:
             return
+        self._undo_merge_key = None
         state = self._redo_stack.pop()
         self._undo_stack.append(state)
         self._root = node_from_dict(copy.deepcopy(state))
@@ -167,22 +176,28 @@ class CollageWorkspace(QWidget):
         return self._settings
 
     def load_project(self, data: dict) -> None:
-        self._push_undo()
-        s = data.get("settings", {})
-        from PySide6.QtGui import QColor
         from math import gcd
+        # Parse everything that can fail first, so that a broken file leaves the
+        # current project untouched.
+        s = data.get("settings", {})
+        root = node_from_dict(data["tree"])
         # Restore aspect ratio — prefer explicit fields, fall back to deriving
         # from width/height for backward compatibility with old project files.
         if "aspect_w" in s and "aspect_h" in s:
-            self._settings.set_aspect(s["aspect_w"], s["aspect_h"])
+            aspect = (int(s["aspect_w"]), int(s["aspect_h"]))
         else:
-            w = s.get("width", 1920)
-            h = s.get("height", 1080)
-            g = gcd(w, h)
-            self._settings.set_aspect(w // g, h // g)
-        self._settings.gap_px = s.get("gap_px", 0)
-        self._settings.background = QColor(s.get("background", "#ffffff"))
-        self._root = node_from_dict(data["tree"])
+            w = int(s.get("width", 1920))
+            h = int(s.get("height", 1080))
+            g = max(gcd(w, h), 1)
+            aspect = (w // g, h // g)
+        gap_px = int(s.get("gap_px", 0))
+        background = QColor(s.get("background", "#ffffff"))
+
+        self._push_undo()
+        self._settings.set_aspect(*aspect)
+        self._settings.gap_px = gap_px
+        self._settings.background = background
+        self._root = root
         self._invalidate_layout()
         self._push_undo()
         self.tree_changed.emit()
@@ -365,16 +380,11 @@ class CollageWorkspace(QWidget):
         painter.save()
         painter.setClipRect(rect)
 
-        # Apply rotation if needed
-        if img_state.rotation != 0:
-            cx = rect.center().x()
-            cy = rect.center().y()
-            painter.translate(cx, cy)
-            painter.rotate(img_state.rotation)
-            painter.translate(-cx, -cy)
-
+        # Size as displayed, i.e. after rotation (matches export_image)
         img_w = pixmap.width()
         img_h = pixmap.height()
+        if img_state.rotation in (90, 270):
+            img_w, img_h = img_h, img_w
         cell_w = rect.width()
         cell_h = rect.height()
 
@@ -382,16 +392,17 @@ class CollageWorkspace(QWidget):
         base_scale = max(cell_w / max(img_w, 1), cell_h / max(img_h, 1))
         scale = base_scale * img_state.zoom
 
-        disp_w = img_w * scale
-        disp_h = img_h * scale
-
         # Pan expressed as fraction of cell dimension
         # pan_x=0 → image centred horizontally
-        offset_x = rect.left() + (cell_w - disp_w) / 2 + img_state.pan_x * cell_w
-        offset_y = rect.top() + (cell_h - disp_h) / 2 + img_state.pan_y * cell_h
+        painter.translate(
+            rect.left() + cell_w / 2 + img_state.pan_x * cell_w,
+            rect.top() + cell_h / 2 + img_state.pan_y * cell_h,
+        )
+        painter.rotate(img_state.rotation)
 
-        target = QRectF(offset_x, offset_y, disp_w, disp_h)
-
+        src_w = pixmap.width() * scale
+        src_h = pixmap.height() * scale
+        target = QRectF(-src_w / 2, -src_h / 2, src_w, src_h)
         painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
         painter.restore()
 
@@ -468,6 +479,8 @@ class CollageWorkspace(QWidget):
             return
 
         delta = event.angleDelta().y()
+        if delta == 0:      # purely horizontal scroll
+            return
         factor = 1.1 if delta > 0 else 1 / 1.1
         new_zoom = max(0.1, min(10.0, leaf.image.zoom * factor))
 
@@ -480,7 +493,7 @@ class CollageWorkspace(QWidget):
             new_image.pan_x, new_image.pan_y, new_image, cw, ch)
         self._root = update_leaf_image(self._root, leaf.id, new_image)
         self._invalidate_layout()
-        self._push_undo()
+        self._push_undo(merge_key=f"zoom:{leaf.id}")
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -880,9 +893,27 @@ class CollageWorkspace(QWidget):
     # Undo / redo
     # ===================================================================
 
-    def _push_undo(self) -> None:
+    def _push_undo(self, merge_key: str | None = None) -> None:
+        """Record the current tree as an undo step.
+
+        Consecutive calls with the same *merge_key* in quick succession
+        (e.g. mouse-wheel ticks) update one step instead of adding many.
+        """
         state = node_to_dict(self._root)
-        if self._undo_stack and self._undo_stack[-1] == state:
+        now = time.monotonic()
+        merge = (
+            merge_key is not None
+            and merge_key == self._undo_merge_key
+            and now - self._undo_merge_time < UNDO_MERGE_SECS
+        )
+        unchanged = bool(self._undo_stack) and self._undo_stack[-1] == state
+        # Never merge into a step this key did not create itself
+        self._undo_merge_key = merge_key if merge or not unchanged else None
+        self._undo_merge_time = now
+        if merge:
+            self._undo_stack[-1] = state
+            return
+        if unchanged:
             return
         self._undo_stack.append(state)
         if len(self._undo_stack) > MAX_UNDO:
@@ -905,12 +936,14 @@ class CollageWorkspace(QWidget):
         provided (e.g. when exporting at a DPI-scaled resolution).
         *transparent* overrides the transparent_bg flag in CanvasSettings.
         """
-        from PIL import Image as PILImage, ImageDraw
+        from PIL import Image as PILImage
 
         W = width  if width  is not None else self._settings.width
         H = height if height is not None else self._settings.height
-        gap = self._settings.gap_px
+        # gap_px refers to the preview resolution; scale it to the export size
+        gap = round(self._settings.gap_px * W / max(self._settings.width, 1))
         bg = self._settings.background
+        self.export_errors = []
         if transparent is None:
             transparent = self._settings.transparent_bg
 
@@ -937,12 +970,7 @@ class CollageWorkspace(QWidget):
                 continue
             leaf = self._get_leaf(cell.node_id)
             if leaf is None or leaf.image is None:
-                if not transparent:
-                    # Fill with a placeholder colour
-                    region = PILImage.new(
-                        "RGB", (r.width(), r.height()), (80, 80, 80))
-                    out.paste(region, (r.left(), r.top()))
-                continue
+                continue    # empty cells show the background
 
             try:
                 from PIL import Image, ImageOps
@@ -951,16 +979,9 @@ class CollageWorkspace(QWidget):
                 if leaf.image.rotation:
                     img = img.rotate(-leaf.image.rotation, expand=True)
                 img = img.convert("RGBA")
-                if not transparent:
-                    background = PILImage.new(
-                        "RGBA", img.size,
-                        (bg.red(), bg.green(), bg.blue(), 255),
-                    )
-                    img = PILImage.alpha_composite(
-                        background, img
-                    ).convert("RGB")
             except Exception as exc:
                 print(f"[export] cannot open {leaf.image.path}: {exc}")
+                self.export_errors.append(leaf.image.path)
                 continue
 
             cw, ch = r.width(), r.height()
@@ -968,25 +989,18 @@ class CollageWorkspace(QWidget):
             scale = max(cw / max(iw, 1), ch / max(ih, 1)) * leaf.image.zoom
             new_iw = max(1, int(iw * scale))
             new_ih = max(1, int(ih * scale))
-            img = img.resize((new_iw, new_ih), PILImage.LANCZOS)
-
             ox = int((cw - new_iw) / 2 + leaf.image.pan_x * cw)
             oy = int((ch - new_ih) / 2 + leaf.image.pan_y * ch)
 
-            # Clip to cell
-            # Determine what portion of the resized image to paste
-            src_x = max(0, -ox)
-            src_y = max(0, -oy)
-            dst_x = max(0, ox) + r.left()
-            dst_y = max(0, oy) + r.top()
-            src_w = min(new_iw - src_x, cw - max(0, ox))
-            src_h = min(new_ih - src_y, ch - max(0, oy))
-            if src_w > 0 and src_h > 0:
-                crop = img.crop((src_x, src_y, src_x + src_w, src_y + src_h))
-                if transparent:
-                    out.alpha_composite(crop, (dst_x, dst_y))
-                else:
-                    out.paste(crop, (dst_x, dst_y))
+            visible = resize_visible(img, (new_iw, new_ih), (ox, oy), (cw, ch))
+            if visible is None:
+                continue
+            crop, (dx, dy) = visible
+            dest = (r.left() + dx, r.top() + dy)
+            if transparent:
+                out.alpha_composite(crop, dest)
+            else:
+                out.paste(crop, dest, mask=crop.getchannel("A"))
 
         return out
 

@@ -113,6 +113,34 @@ def load_pixmap(path: str, max_dim: int = 0) -> Optional[QPixmap]:
         return None
 
 
+def resize_visible(
+    img: Image.Image,
+    size: tuple[int, int],
+    offset: tuple[int, int],
+    clip: tuple[int, int],
+) -> Optional[tuple[Image.Image, tuple[int, int]]]:
+    """Scale *img* to *size*, but only compute the part that is visible when
+    it is placed at *offset* inside an area of *clip* pixels.
+
+    Returns (visible part, its position inside the area), or None if nothing
+    is visible. Avoids huge intermediate images at high zoom levels.
+    """
+    left, top = max(0, offset[0]), max(0, offset[1])
+    right = min(clip[0], offset[0] + size[0])
+    bottom = min(clip[1], offset[1] + size[1])
+    if right <= left or bottom <= top:
+        return None
+    sx, sy = img.width / size[0], img.height / size[1]
+    box = (
+        (left - offset[0]) * sx,
+        (top - offset[1]) * sy,
+        min((right - offset[0]) * sx, img.width),
+        min((bottom - offset[1]) * sy, img.height),
+    )
+    part = img.resize((right - left, bottom - top), Image.LANCZOS, box=box)
+    return part, (left, top)
+
+
 def load_full_pixmap(path: str) -> Optional[QPixmap]:
     """Load at full resolution (for export or high-quality zoom)."""
     return load_pixmap(path, max_dim=0)
