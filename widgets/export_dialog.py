@@ -48,6 +48,13 @@ class ExportDialog(QDialog):
         "TIFF":     ".tiff",
         "JPEG XL":  ".jxl",
     }
+    _KNOWN_EXTS = {
+        "JPEG":     (".jpg", ".jpeg"),
+        "PNG":      (".png",),
+        "WebP":     (".webp",),
+        "TIFF":     (".tiff", ".tif"),
+        "JPEG XL":  (".jxl",),
+    }
 
     def __init__(
         self,
@@ -240,8 +247,8 @@ class ExportDialog(QDialog):
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
 
-        # Switch stack to initial format
-        self._on_format_changed(initial_format)
+        # Show the options of the selected format (a preset may have changed it)
+        self._on_format_changed(self._fmt_combo.currentText())
 
     # ===================================================================
     # Events
@@ -253,7 +260,12 @@ class ExportDialog(QDialog):
         # Update file extension in path
         cur = Path(self._path_edit.text())
         new_ext = self.EXTS.get(fmt, ".jpg")
-        self._path_edit.setText(str(cur.with_suffix(new_ext)))
+        if cur.suffix.lower() in self._KNOWN_EXTS.get(fmt, ()):
+            return
+        # Only replace image extensions, so "Trip.2024" keeps its full name
+        known = {e for exts in self._KNOWN_EXTS.values() for e in exts}
+        base = cur.stem if cur.suffix.lower() in known else cur.name
+        self._path_edit.setText(str(cur.with_name(base + new_ext)) if base else "")
 
     def _browse(self) -> None:
         cur = Path(self._path_edit.text())

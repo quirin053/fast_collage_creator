@@ -120,11 +120,7 @@ jobs:
           Categories=Graphics;
           EOF
 
-          if [ -f icon.png ]; then
-            cp icon.png AppDir/FastCollageCreator.png
-          else
-            python3 -c "from PIL import Image; Image.new('RGBA',(256,256),(40,40,40,255)).save('AppDir/FastCollageCreator.png')"
-          fi
+          python3 -c "from PIL import Image; Image.open('icons/icon.ico').convert('RGBA').resize((256, 256), Image.LANCZOS).save('AppDir/FastCollageCreator.png')"
 
           cat > AppDir/AppRun << 'APPRUN'
           #!/bin/bash

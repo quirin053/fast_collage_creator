@@ -123,6 +123,12 @@ class FreeFloatTests(unittest.TestCase):
                 image = workspace.export_image(300, 200, False)
                 self.assertEqual(image.getpixel((150, 100)), expected)
 
+    def test_missing_floating_image_is_reported(self):
+        missing = str(self.dir / "missing.png")
+        workspace = self._workspace(self._floating(path=missing))
+        workspace.export_image(60, 40, False)
+        self.assertEqual(workspace.export_errors, [missing])
+
     def test_project_round_trip(self):
         workspace = self._workspace(self._floating(float_x=0.3, layer=4))
         workspace._settings.free_float = True
