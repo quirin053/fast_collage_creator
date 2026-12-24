@@ -12,14 +12,12 @@ Responsibilities:
 from __future__ import annotations
 
 import copy
-import json
 import time
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from PySide6.QtCore import (
-    QPoint, QPointF, QRect, QRectF, Qt, QUrl, Signal,
+    QPoint, QPointF, QRect, QRectF, Qt, Signal,
 )
 from PySide6.QtGui import (
     QBrush, QColor, QContextMenuEvent, QCursor, QDragEnterEvent,
@@ -30,13 +28,17 @@ from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from models.bsp_tree import (
     ImageState, LeafNode, Node, SplitDirection, SplitNode,
-    all_leaves, all_splits, find_valid_crossing, find_node,
-    find_parent, make_default_tree,
+    all_leaves, find_valid_crossing, find_node,
+    make_default_tree,
     node_from_dict, node_to_dict,
     remove_leaf, rotate_split, split_leaf, try_merge_borders,
     update_leaf_image,
 )
+from models.floating_image import (
+    FloatingImage, float_from_dict, float_to_dict, migrate_cell_floats,
+)
 from utils.image_utils import resize_visible, thumbnail_cache
+from utils.thumbnail_loader import thumbnail_loader
 from widgets.settings_bar import CanvasSettings
 
 # -----------------------------------------------------------------------
@@ -47,6 +49,7 @@ ALIGN_TOL = 2         # pixels – tolerance for grouping co-linear borders
 SNAP_TOL = 6          # pixels – tolerance for snap/unify preview during drag
 MAX_UNDO = 50         # maximum undo steps
 THUMB_MAX = 1024      # max dimension for in-canvas preview thumbnails
+FLOAT_SIZE = 0.28     # default size of floating images (fraction of the canvas)
 UNDO_MERGE_SECS = 0.6 # wheel ticks closer together than this share one undo step
 
 
@@ -89,6 +92,8 @@ class CollageWorkspace(QWidget):
 
         self._settings: CanvasSettings = CanvasSettings()
         self._root: Node = make_default_tree()
+        self._floats: list[FloatingImage] = []   # back to front
+        self._float_all: bool = self._settings.free_float
 
         # Layout cache (rebuilt on repaint / resize)
         self._cells: list[CellInfo] = []
@@ -127,6 +132,9 @@ class CollageWorkspace(QWidget):
         # Paths that could not be read during the last export_image() call
         self.export_errors: list[str] = []
 
+        # Repaint when a preview has been loaded in the background
+        thumbnail_loader.ready.connect(self._on_thumbnail_ready)
+
         # Background fill
         self.setAutoFillBackground(True)
         bg = self.palette()
@@ -139,14 +147,24 @@ class CollageWorkspace(QWidget):
 
     def apply_settings(self, settings: CanvasSettings) -> None:
         self._settings = settings
-        self.update()
+        if settings.free_float != self._float_all:
+            self._float_all = settings.free_float
+            self._push_undo()
+            if self._float_all:
+                self._detach_cells([ln for ln in all_leaves(self._root) if ln.image])
+            else:
+                for image in list(self._floats):
+                    self._dock_float(image, image.home)
+            self._push_undo()
+            self.tree_changed.emit()
+        self._invalidate_layout()
 
     def undo(self) -> None:
         if len(self._undo_stack) < 2:
             return
         self._undo_merge_key = None
         self._redo_stack.append(self._undo_stack.pop())
-        self._root = node_from_dict(copy.deepcopy(self._undo_stack[-1]))
+        self._restore(self._undo_stack[-1])
         self._invalidate_layout()
         self.tree_changed.emit()
 
@@ -156,7 +174,7 @@ class CollageWorkspace(QWidget):
         self._undo_merge_key = None
         state = self._redo_stack.pop()
         self._undo_stack.append(state)
-        self._root = node_from_dict(copy.deepcopy(state))
+        self._restore(state)
         self._invalidate_layout()
         self.tree_changed.emit()
 
@@ -172,7 +190,7 @@ class CollageWorkspace(QWidget):
                 "background": self._settings.background.name(),
                 "free_float": self._settings.free_float,
             },
-            "tree": node_to_dict(self._root),
+            **self._state(),
         }
 
     @property
@@ -184,7 +202,12 @@ class CollageWorkspace(QWidget):
         # Parse everything that can fail first, so that a broken file leaves the
         # current project untouched.
         s = data.get("settings", {})
-        root = node_from_dict(data["tree"])
+        tree, floats = data["tree"], data.get("floats")
+        if floats is None:      # older file: floating images stored in cells
+            tree, floats = migrate_cell_floats(tree, bool(s.get("free_float")))
+        else:
+            floats = [float_from_dict(d) for d in floats]
+        root = node_from_dict(tree)
         # Restore aspect ratio — prefer explicit fields, fall back to deriving
         # from width/height for backward compatibility with old project files.
         if "aspect_w" in s and "aspect_h" in s:
@@ -202,8 +225,9 @@ class CollageWorkspace(QWidget):
         self._settings.set_aspect(*aspect)
         self._settings.gap_px = gap_px
         self._settings.background = background
-        self._settings.free_float = free_float
+        self._settings.free_float = self._float_all = free_float
         self._root = root
+        self._floats = floats
         self._invalidate_layout()
         self._push_undo()
         self.tree_changed.emit()
@@ -310,8 +334,7 @@ class CollageWorkspace(QWidget):
             # Image
             leaf = self._get_leaf(cell.node_id)
             if leaf and leaf.image:
-                if not self._is_floating(leaf.image):
-                    self._draw_image(painter, leaf.image, cell_rect)
+                self._draw_image(painter, leaf.image, cell_rect)
             else:
                 # Empty placeholder
                 pen = QPen(QColor("#888888"))
@@ -362,6 +385,7 @@ class CollageWorkspace(QWidget):
                 width = ui_gap
 
             pen = QPen(colour, width)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)  # stay inside the canvas
             painter.setPen(pen)
             p = int(border.position)
             r = border.rect
@@ -371,8 +395,10 @@ class CollageWorkspace(QWidget):
                 painter.drawLine(r.left(), p, r.right(), p)
 
         # Floating images are always above the grid and its borders.
-        for leaf in self._ordered_float_leaves():
-            self._draw_floating_image(painter, leaf, canvas)
+        frame = ui_gap if gap > 0 else 0
+        for image in self._floats:
+            self._draw_floating_image(
+                painter, image, canvas, frame if image.frame else 0)
 
         # -- Canvas border
         pen = QPen(QColor("#222222"), 1)
@@ -381,74 +407,63 @@ class CollageWorkspace(QWidget):
 
         painter.end()
 
-    def _is_floating(self, image: ImageState) -> bool:
-        return self._settings.free_float or image.free_float
+    def _on_thumbnail_ready(self, _path: str, size: int) -> None:
+        if size == THUMB_MAX:
+            self.update()
 
-    def _ordered_float_leaves(self) -> list[LeafNode]:
-        leaves = [
-            leaf for leaf in all_leaves(self._root)
-            if leaf.image is not None and self._is_floating(leaf.image)
-        ]
-        return sorted(leaves, key=lambda leaf: leaf.image.layer)
-
-    def _floating_rect(
-        self, leaf: LeafNode, canvas: QRect,
-    ) -> Optional[QRectF]:
-        if leaf.image is None:
-            return None
-        pixmap = thumbnail_cache.load(leaf.image.path, THUMB_MAX)
+    def _floating_rect(self, image: FloatingImage, canvas: QRect) -> QRectF:
+        pixmap = thumbnail_loader.request(image.path, THUMB_MAX)
         if pixmap is None or pixmap.isNull():
-            return None
-        img_w, img_h = pixmap.width(), pixmap.height()
-        if leaf.image.rotation in (90, 270):
+            img_w, img_h = 3, 2     # placeholder while loading or if unreadable
+        else:
+            img_w, img_h = pixmap.width(), pixmap.height()
+        if image.rotation in (90, 270):
             img_w, img_h = img_h, img_w
 
-        cell = next(
-            (cell for cell in self._cells if cell.node_id == leaf.id), None)
-        if leaf.image.float_x is None or leaf.image.float_y is None:
-            center_x = cell.rect.center().x() if cell else canvas.center().x()
-            center_y = cell.rect.center().y() if cell else canvas.center().y()
-        else:
-            center_x = canvas.left() + leaf.image.float_x * canvas.width()
-            center_y = canvas.top() + leaf.image.float_y * canvas.height()
-
-        fit_scale = min(
-            canvas.width() * 0.28 / max(img_w, 1),
-            canvas.height() * 0.28 / max(img_h, 1),
-        )
-        scale = fit_scale * leaf.image.zoom
+        scale = image.zoom * min(canvas.width() * FLOAT_SIZE / max(img_w, 1),
+                                 canvas.height() * FLOAT_SIZE / max(img_h, 1))
         width, height = img_w * scale, img_h * scale
-        return QRectF(center_x - width / 2, center_y - height / 2, width, height)
+        return QRectF(
+            canvas.left() + image.x * canvas.width() - width / 2,
+            canvas.top() + image.y * canvas.height() - height / 2,
+            width, height,
+        )
 
-    def _draw_floating_image(
-        self, painter: QPainter, leaf: LeafNode, canvas: QRect,
-    ) -> None:
-        if leaf.image is None:
-            return
-        pixmap = thumbnail_cache.load(leaf.image.path, THUMB_MAX)
-        target = self._floating_rect(leaf, canvas)
-        if pixmap is None or pixmap.isNull() or target is None:
-            return
+    def _draw_floating_image(self, painter: QPainter, image: FloatingImage,
+                             canvas: QRect, frame: int) -> None:
+        pixmap = thumbnail_loader.request(image.path, THUMB_MAX)
+        target = self._floating_rect(image, canvas)
         painter.save()
         painter.setClipRect(canvas)
-        if leaf.image.rotation:
-            painter.translate(target.center())
-            painter.rotate(leaf.image.rotation)
-            source_width, source_height = target.width(), target.height()
-            if leaf.image.rotation in (90, 270):
-                source_width, source_height = source_height, source_width
-            centered = QRectF(-source_width / 2, -source_height / 2,
-                              source_width, source_height)
-            painter.drawPixmap(centered, pixmap, QRectF(pixmap.rect()))
+        if frame:
+            for rect in _frame_rects(target.x(), target.y(),
+                                     target.width(), target.height(), frame):
+                painter.fillRect(QRectF(*rect), self._settings.background)
+        if pixmap is None or pixmap.isNull():
+            failed = thumbnail_loader.has_failed(image.path, THUMB_MAX)
+            painter.fillRect(target, QColor("#555555"))
+            painter.setPen(QColor("#bbbbbb"))
+            painter.drawText(target, Qt.AlignmentFlag.AlignCenter,
+                             "Cannot read image" if failed else "Loading…")
         else:
-            painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+            width, height = target.width(), target.height()
+            if image.rotation in (90, 270):
+                width, height = height, width
+            painter.translate(target.center())
+            painter.rotate(image.rotation)
+            painter.drawPixmap(QRectF(-width / 2, -height / 2, width, height),
+                               pixmap, QRectF(pixmap.rect()))
         painter.restore()
 
     def _draw_image(self, painter: QPainter,
                     img_state: ImageState, rect: QRect) -> None:
-        pixmap: Optional[QPixmap] = thumbnail_cache.load(
+        pixmap: Optional[QPixmap] = thumbnail_loader.request(
             img_state.path, THUMB_MAX)
         if pixmap is None or pixmap.isNull():
+            failed = thumbnail_loader.has_failed(img_state.path, THUMB_MAX)
+            painter.setPen(QColor("#999999"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                             "Cannot read image" if failed else "Loading…")
             return
 
         painter.save()
@@ -490,20 +505,9 @@ class CollageWorkspace(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             floating = self._floating_image_at(pos)
             if floating is not None:
-                leaf, _ = floating
-                self._floating_drag_id = leaf.id
+                self._floating_drag_id = floating.id
                 self._floating_drag_start = pos
-                if leaf.image.float_x is None or leaf.image.float_y is None:
-                    canvas = self._canvas_rect()
-                    cell = next((c for c in self._cells if c.node_id == leaf.id), None)
-                    center = cell.rect.center() if cell else canvas.center()
-                    self._floating_start_value = (
-                        (center.x() - canvas.left()) / max(canvas.width(), 1),
-                        (center.y() - canvas.top()) / max(canvas.height(), 1),
-                    )
-                else:
-                    self._floating_start_value = (
-                        leaf.image.float_x, leaf.image.float_y)
+                self._floating_start_value = (floating.x, floating.y)
                 self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
                 return
             # Try to hit a border first
@@ -571,29 +575,25 @@ class CollageWorkspace(QWidget):
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         pos = event.position().toPoint()
-        cell = self._cell_at(pos)
-        floating = self._floating_image_at(pos)
-        leaf = floating[0] if floating else (
-            self._get_leaf(cell.node_id) if cell else None)
-        if leaf is None or leaf.image is None:
-            return
-
         delta = event.angleDelta().y()
         if delta == 0:      # purely horizontal scroll
             return
         factor = 1.1 if delta > 0 else 1 / 1.1
-        new_zoom = max(0.1, min(10.0, leaf.image.zoom * factor))
 
+        floating = self._floating_image_at(pos)
+        if floating is not None:
+            self._update_float(
+                floating.id, zoom=max(0.1, min(10.0, floating.zoom * factor)))
+            self._push_undo(merge_key=f"zoom:{floating.id}")
+            return
+
+        cell = self._cell_at(pos)
+        leaf = self._get_leaf(cell.node_id) if cell else None
+        if leaf is None or leaf.image is None:
+            return
         new_image = copy.copy(leaf.image)
-        new_image.zoom = new_zoom
-        if self._is_floating(new_image):
-            self._root = update_leaf_image(self._root, leaf.id, new_image)
-            self._invalidate_layout()
-            self._push_undo(merge_key=f"zoom:{leaf.id}")
-            return
+        new_image.zoom = max(0.1, min(10.0, leaf.image.zoom * factor))
         # Re-clamp pan for the new zoom level
-        if cell is None:
-            return
         cw = max(cell.rect.width(), 1)
         ch = max(cell.rect.height(), 1)
         new_image.pan_x, new_image.pan_y = _clamp_pan(
@@ -619,10 +619,12 @@ class CollageWorkspace(QWidget):
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
         pos = event.pos()
-        cell = self._cell_at(pos)
         floating = self._floating_image_at(pos)
-        leaf = floating[0] if floating else (
-            self._get_leaf(cell.node_id) if cell else None)
+        if floating is not None:
+            self._floating_context_menu(floating, event.globalPos())
+            return
+        cell = self._cell_at(pos)
+        leaf = self._get_leaf(cell.node_id) if cell else None
         if leaf is None:
             return
 
@@ -650,14 +652,8 @@ class CollageWorkspace(QWidget):
         fit_act.setEnabled(leaf.image is not None)
         free_float_act = menu.addAction("Free Float")
         free_float_act.setCheckable(True)
-        free_float_act.setChecked(bool(leaf.image and leaf.image.free_float))
+        free_float_act.setChecked(False)
         free_float_act.setEnabled(leaf.image is not None)
-        front_act = menu.addAction("Bring to Front")
-        front_act.setEnabled(
-            leaf.image is not None and self._is_floating(leaf.image))
-        back_act = menu.addAction("Send to Back")
-        back_act.setEnabled(
-            leaf.image is not None and self._is_floating(leaf.image))
 
         chosen = menu.exec(event.globalPos())
         if chosen is None:
@@ -691,34 +687,123 @@ class CollageWorkspace(QWidget):
         elif chosen == fit_act and leaf.image:
             img = copy.copy(leaf.image)
             img.pan_x, img.pan_y, img.zoom = 0.0, 0.0, 1.0
-            img.float_x = img.float_y = None    # back to the centre of its cell
             self._root = update_leaf_image(self._root, leaf.id, img)
         elif chosen == free_float_act and leaf.image:
-            img = copy.copy(leaf.image)
-            img.free_float = not img.free_float
-            if img.free_float and (img.float_x is None or img.float_y is None):
-                canvas = self._canvas_rect()
-                cell_info = next(
-                    (c for c in self._cells if c.node_id == leaf.id), None)
-                center = cell_info.rect.center() if cell_info else canvas.center()
-                img.float_x = (center.x() - canvas.left()) / max(canvas.width(), 1)
-                img.float_y = (center.y() - canvas.top()) / max(canvas.height(), 1)
-            self._root = update_leaf_image(self._root, leaf.id, img)
-        elif chosen in (front_act, back_act) and leaf.image:
-            images = [
-                ln.image for ln in all_leaves(self._root)
-                if ln.image and self._is_floating(ln.image)
-            ]
-            img = copy.copy(leaf.image)
-            if chosen == front_act:
-                img.layer = max((i.layer for i in images), default=0) + 1
-            else:
-                img.layer = min((i.layer for i in images), default=0) - 1
-            self._root = update_leaf_image(self._root, leaf.id, img)
+            self._detach_cells([leaf])
 
         self._invalidate_layout()
         self._push_undo()
         self.tree_changed.emit()
+
+    def _floating_context_menu(self, image: FloatingImage,
+                               global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        dock_target = self._dock_target(image)
+        free_float_act = menu.addAction("Free Float")
+        free_float_act.setCheckable(True)
+        free_float_act.setChecked(True)
+        free_float_act.setEnabled(dock_target is not None)
+        frame_act = menu.addAction("Show Frame")
+        frame_act.setCheckable(True)
+        frame_act.setChecked(image.frame)
+        frame_act.setEnabled(self._settings.gap_px > 0)
+        menu.addSeparator()
+        front_act = menu.addAction("Bring to Front")
+        back_act = menu.addAction("Send to Back")
+        menu.addSeparator()
+        rotate_cw = menu.addAction("Rotate 90° CW")
+        rotate_ccw = menu.addAction("Rotate 90° CCW")
+        reset_act = menu.addAction("Reset Zoom")
+        remove_act = menu.addAction("Remove Image")
+
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+
+        self._push_undo()
+        others = [f for f in self._floats if f.id != image.id]
+        if chosen == free_float_act:
+            self._dock_float(image, dock_target)
+        elif chosen == frame_act:
+            self._update_float(image.id, frame=not image.frame)
+        elif chosen == front_act:
+            self._floats = [*others, image]
+        elif chosen == back_act:
+            self._floats = [image, *others]
+        elif chosen == rotate_cw:
+            self._update_float(image.id, rotation=(image.rotation + 90) % 360)
+        elif chosen == rotate_ccw:
+            self._update_float(image.id, rotation=(image.rotation - 90) % 360)
+        elif chosen == reset_act:
+            self._update_float(image.id, zoom=1.0)
+        elif chosen == remove_act:
+            self._floats = others
+        self._invalidate_layout()
+        self._push_undo()
+        self.tree_changed.emit()
+
+    # ===================================================================
+    # Floating images
+    # ===================================================================
+
+    def add_floating(self, paths: list[str]) -> None:
+        """Insert images as floating objects around the canvas centre."""
+        if not paths:
+            return
+        self._push_undo()
+        for path in paths:
+            # Cascade, so that images do not hide each other completely
+            step = len(self._floats) % 8 * 0.04
+            self._floats = [*self._floats,
+                            FloatingImage(path, x=0.36 + step, y=0.36 + step)]
+        self._push_undo()
+        self.update()
+        self.tree_changed.emit()
+
+    def _update_float(self, float_id: str, **changes) -> None:
+        self._floats = [replace(f, **changes) if f.id == float_id else f
+                        for f in self._floats]
+        self.update()
+
+    def _canvas_fraction(self, pos: QPoint) -> tuple[float, float]:
+        canvas = self._canvas_rect()
+        return (
+            max(0.0, min(1.0, (pos.x() - canvas.left()) / max(canvas.width(), 1))),
+            max(0.0, min(1.0, (pos.y() - canvas.top()) / max(canvas.height(), 1))),
+        )
+
+    def _detach_cells(self, leaves: list[LeafNode]) -> None:
+        """Turn the images of these cells into floating ones."""
+        self._compute_layout()
+        rects = {c.node_id: c.rect for c in self._cells}
+        for leaf in leaves:
+            x, y = self._canvas_fraction(rects[leaf.id].center())
+            self._floats = [*self._floats, FloatingImage(
+                leaf.image.path, x=x, y=y,
+                rotation=leaf.image.rotation, home=leaf.id)]
+            self._root = update_leaf_image(self._root, leaf.id, None)
+
+    def _dock_target(self, image: FloatingImage) -> Optional[str]:
+        """The empty cell an image can go to: its former one, or the one
+        below its centre."""
+        canvas = self._canvas_rect()
+        below = self._cell_at(QPoint(
+            canvas.left() + int(image.x * (canvas.width() - 1)),
+            canvas.top() + int(image.y * (canvas.height() - 1))))
+        for cell_id in (image.home, below.node_id if below else None):
+            leaf = self._get_leaf(cell_id) if cell_id else None
+            if leaf is not None and leaf.image is None:
+                return cell_id
+        return None
+
+    def _dock_float(self, image: FloatingImage, cell_id: Optional[str]) -> None:
+        """Put a floating image into a cell, unless that is gone or occupied."""
+        leaf = self._get_leaf(cell_id) if cell_id else None
+        if leaf is None or leaf.image is not None:
+            return
+        self._root = update_leaf_image(self._root, leaf.id, ImageState(
+            path=image.path, rotation=image.rotation))
+        self._floats = [f for f in self._floats if f.id != image.id]
 
     # ===================================================================
     # Drag & Drop (image files → cells)
@@ -731,7 +816,9 @@ class CollageWorkspace(QWidget):
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
         if event.mimeData().hasUrls():
             cell = self._cell_at(event.position().toPoint())
-            self._drop_target_cell = cell.node_id if cell else None
+            # With "Free Float (all)" the image is not dropped into the cell
+            self._drop_target_cell = (
+                cell.node_id if cell and not self._float_all else None)
             self.update()
             event.acceptProposedAction()
 
@@ -755,8 +842,12 @@ class CollageWorkspace(QWidget):
         # When multiple images are dragged onto one cell, use only the first
         path = urls[0].toLocalFile()
         self._push_undo()
-        self._root = update_leaf_image(
-            self._root, cell.node_id, ImageState(path=path))
+        if self._float_all:
+            x, y = self._canvas_fraction(pos)
+            self._floats = [*self._floats, FloatingImage(path, x=x, y=y)]
+        else:
+            self._root = update_leaf_image(
+                self._root, cell.node_id, ImageState(path=path))
         self._invalidate_layout()
         self._push_undo()
         self.tree_changed.emit()
@@ -962,36 +1053,24 @@ class CollageWorkspace(QWidget):
         self._root = update_leaf_image(self._root, leaf.id, new_image)
         self._invalidate_layout()
 
-    def _floating_image_at(
-        self, pos: QPoint,
-    ) -> Optional[tuple[LeafNode, QRectF]]:
-        if not self._cells:
-            self._compute_layout()
+    def _floating_image_at(self, pos: QPoint) -> Optional[FloatingImage]:
         canvas = self._canvas_rect()
-        for leaf in reversed(self._ordered_float_leaves()):
-            rect = self._floating_rect(leaf, canvas)
-            if rect is not None and rect.contains(QPointF(pos)):
-                return leaf, rect
+        if not canvas.contains(pos):
+            return None
+        for image in reversed(self._floats):
+            if self._floating_rect(image, canvas).contains(QPointF(pos)):
+                return image
         return None
 
     def _update_floating_drag(self, pos: QPoint) -> None:
         if self._floating_drag_id is None:
             return
-        leaf = self._get_leaf(self._floating_drag_id)
-        if leaf is None or leaf.image is None:
-            return
         canvas = self._canvas_rect()
-        image = copy.copy(leaf.image)
-        image.float_x = self._floating_start_value[0] + (
-            pos.x() - self._floating_drag_start.x()
-        ) / max(canvas.width(), 1)
-        image.float_y = self._floating_start_value[1] + (
-            pos.y() - self._floating_drag_start.y()
-        ) / max(canvas.height(), 1)
-        image.float_x = max(0.0, min(1.0, image.float_x))
-        image.float_y = max(0.0, min(1.0, image.float_y))
-        self._root = update_leaf_image(self._root, leaf.id, image)
-        self._invalidate_layout()
+        delta = pos - self._floating_drag_start
+        x = self._floating_start_value[0] + delta.x() / max(canvas.width(), 1)
+        y = self._floating_start_value[1] + delta.y() / max(canvas.height(), 1)
+        self._update_float(self._floating_drag_id,
+                           x=max(0.0, min(1.0, x)), y=max(0.0, min(1.0, y)))
 
     # ===================================================================
     # Hit testing
@@ -1060,24 +1139,31 @@ class CollageWorkspace(QWidget):
         new_ids = {ln.id for ln in all_leaves(self._root)}
         fresh = new_ids - old_ids
         for new_id in fresh:
-            image = copy.deepcopy(source_leaf.image)
-            if image.float_x is not None and image.float_y is not None:
-                # Shift the copy so it does not hide the original
-                image.float_x += -0.05 if image.float_x > 0.9 else 0.05
-                image.float_y += -0.05 if image.float_y > 0.9 else 0.05
-            self._root = update_leaf_image(self._root, new_id, image)
+            self._root = update_leaf_image(
+                self._root, new_id, copy.deepcopy(source_leaf.image))
 
     # ===================================================================
     # Undo / redo
     # ===================================================================
 
+    def _state(self) -> dict:
+        """The images and their layout as a JSON-compatible dict."""
+        return {
+            "tree": node_to_dict(self._root),
+            "floats": [float_to_dict(f) for f in self._floats],
+        }
+
+    def _restore(self, state: dict) -> None:
+        self._root = node_from_dict(state["tree"])
+        self._floats = [float_from_dict(d) for d in state["floats"]]
+
     def _push_undo(self, merge_key: str | None = None) -> None:
-        """Record the current tree as an undo step.
+        """Record the current state as an undo step.
 
         Consecutive calls with the same *merge_key* in quick succession
         (e.g. mouse-wheel ticks) update one step instead of adding many.
         """
-        state = node_to_dict(self._root)
+        state = self._state()
         now = time.monotonic()
         merge = (
             merge_key is not None
@@ -1149,19 +1235,9 @@ class CollageWorkspace(QWidget):
             leaf = self._get_leaf(cell.node_id)
             if leaf is None or leaf.image is None:
                 continue    # empty cells show the background
-            if self._is_floating(leaf.image):
-                continue    # drawn on top of the grid below
 
-            try:
-                from PIL import Image, ImageOps
-                img = Image.open(leaf.image.path)
-                img = ImageOps.exif_transpose(img)
-                if leaf.image.rotation:
-                    img = img.rotate(-leaf.image.rotation, expand=True)
-                img = img.convert("RGBA")
-            except Exception as exc:
-                print(f"[export] cannot open {leaf.image.path}: {exc}")
-                self.export_errors.append(leaf.image.path)
+            img = self._open_for_export(leaf.image.path, leaf.image.rotation)
+            if img is None:
                 continue
 
             cw, ch = r.width(), r.height()
@@ -1182,36 +1258,26 @@ class CollageWorkspace(QWidget):
             else:
                 out.paste(crop, dest, mask=crop.getchannel("A"))
 
-        for leaf in self._ordered_float_leaves():
-            if leaf.image is None:
+        for image in self._floats:
+            img = self._open_for_export(image.path, image.rotation)
+            if img is None:
                 continue
-            try:
-                from PIL import Image, ImageOps
-                img = Image.open(leaf.image.path)
-                img = ImageOps.exif_transpose(img)
-                if leaf.image.rotation:
-                    img = img.rotate(-leaf.image.rotation, expand=True)
-                img = img.convert("RGBA")
-            except Exception as exc:
-                print(f"[export] cannot open {leaf.image.path}: {exc}")
-                self.export_errors.append(leaf.image.path)
-                continue
-
             iw, ih = img.size
-            scale = min(W * 0.28 / max(iw, 1), H * 0.28 / max(ih, 1))
-            scale *= leaf.image.zoom
+            scale = image.zoom * min(W * FLOAT_SIZE / max(iw, 1),
+                                     H * FLOAT_SIZE / max(ih, 1))
             new_iw = max(1, int(iw * scale))
             new_ih = max(1, int(ih * scale))
+            left = int(image.x * W - new_iw / 2)
+            top = int(image.y * H - new_ih / 2)
 
-            cell = next((c for c in cells if c.node_id == leaf.id), None)
-            if leaf.image.float_x is None or leaf.image.float_y is None:
-                center_x = cell.rect.center().x() if cell else W / 2
-                center_y = cell.rect.center().y() if cell else H / 2
-            else:
-                center_x = leaf.image.float_x * W
-                center_y = leaf.image.float_y * H
-            left = int(center_x - new_iw / 2)
-            top = int(center_y - new_ih / 2)
+            if image.frame and gap > 0:
+                # Like the gap: background colour, or see-through
+                colour = ((0, 0, 0, 0) if transparent
+                          else (bg.red(), bg.green(), bg.blue()))
+                for x, y, w, h in _frame_rects(left, top, new_iw, new_ih, gap):
+                    box = (max(0, x), max(0, y), min(W, x + w), min(H, y + h))
+                    if box[0] < box[2] and box[1] < box[3]:
+                        out.paste(colour, box)
 
             visible = resize_visible(img, (new_iw, new_ih), (left, top), (W, H))
             if visible is None:
@@ -1223,6 +1289,19 @@ class CollageWorkspace(QWidget):
                 out.paste(crop, dest, mask=crop.getchannel("A"))
 
         return out
+
+    def _open_for_export(self, path: str, rotation: int):
+        """Open an image as RGBA, or record the error and return None."""
+        from PIL import Image, ImageOps
+        try:
+            img = ImageOps.exif_transpose(Image.open(path))
+            if rotation:
+                img = img.rotate(-rotation, expand=True)
+            return img.convert("RGBA")
+        except Exception as exc:
+            print(f"[export] cannot open {path}: {exc}")
+            self.export_errors.append(path)
+            return None
 
 
 # ===================================================================
@@ -1268,6 +1347,17 @@ def _clamp_pan(pan_x: float, pan_y: float,
     pan_x = max(-max_pan_x, min(max_pan_x, pan_x))
     pan_y = max(-max_pan_y, min(max_pan_y, pan_y))
     return pan_x, pan_y
+
+
+def _frame_rects(x: float, y: float, w: float, h: float,
+                 width: int) -> list[tuple[float, float, float, float]]:
+    """The four sides (x, y, w, h) of a frame around the given rect."""
+    return [
+        (x - width, y - width, w + 2 * width, width),
+        (x - width, y + h, w + 2 * width, width),
+        (x - width, y, width, h),
+        (x + w, y, width, h),
+    ]
 
 
 def _set_ratio(root: Node, node_id: str, ratio: float) -> Node:

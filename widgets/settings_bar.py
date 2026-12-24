@@ -161,7 +161,8 @@ class SettingsBar(QWidget):
 
         self._free_float_check = QCheckBox("Free Float (all)")
         self._free_float_check.setToolTip(
-            "Allow every image to float above the grid"
+            "Turn all images into floating ones and drop new images freely.\n"
+            "Unchecking returns them to their former cells if these are empty."
         )
         self._free_float_check.toggled.connect(self._on_change)
         layout.addWidget(self._free_float_check)
@@ -178,12 +179,15 @@ class SettingsBar(QWidget):
 
         # ---- Save / Load ------------------------------------------
         save_btn = QPushButton("💾 Save")
+        save_btn.setToolTip("Ctrl+S")
         save_btn.clicked.connect(self.save_requested)
         layout.addWidget(save_btn)
         save_as_btn = QPushButton("Save As")
+        save_as_btn.setToolTip("Ctrl+Shift+S")
         save_as_btn.clicked.connect(self.save_as_requested)
         layout.addWidget(save_as_btn)
         load_btn = QPushButton("📂 Load")
+        load_btn.setToolTip("Ctrl+O")
         load_btn.clicked.connect(self.load_requested)
         layout.addWidget(load_btn)
 

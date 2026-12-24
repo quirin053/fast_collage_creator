@@ -113,6 +113,7 @@ class CollageWorkspaceTests(unittest.TestCase):
     def _image_path(self, color):
         path = str(Path(self.temp_dir.name) / "image.png")
         Image.new("RGBA", (4, 4), color).save(path)
+        thumbnail_cache.load(path, collage_workspace.THUMB_MAX)
         return path
 
     def test_context_menu_split_is_undoable_and_redoable(self):

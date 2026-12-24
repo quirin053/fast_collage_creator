@@ -92,8 +92,8 @@ def pil_to_qimage(pil_img: Image.Image) -> QImage:
     return qimg.copy()  # detach from the data buffer
 
 
-def load_pixmap(path: str, max_dim: int = 0) -> Optional[QPixmap]:
-    """Load an image from *path* and return a QPixmap.
+def load_qimage(path: str, max_dim: int = 0) -> Optional[QImage]:
+    """Load an image from *path* and return a QImage (safe in any thread).
     If *max_dim* > 0 the image is downscaled so that neither
     dimension exceeds *max_dim* (preserving aspect ratio).
     Returns None on failure.
@@ -106,11 +106,16 @@ def load_pixmap(path: str, max_dim: int = 0) -> Optional[QPixmap]:
         if max_dim > 0:
             img.thumbnail((max_dim, max_dim), Image.LANCZOS)
 
-        qimg = pil_to_qimage(img)
-        return QPixmap.fromImage(qimg)
+        return pil_to_qimage(img)
     except Exception as exc:  # noqa: BLE001
         print(f"[image_utils] Could not load {path}: {exc}")
         return None
+
+
+def load_pixmap(path: str, max_dim: int = 0) -> Optional[QPixmap]:
+    """Like load_qimage, but returns a QPixmap (main thread only)."""
+    image = load_qimage(path, max_dim)
+    return None if image is None else QPixmap.fromImage(image)
 
 
 def resize_visible(

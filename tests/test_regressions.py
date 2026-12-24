@@ -61,6 +61,7 @@ class RegressionTests(unittest.TestCase):
     def _image(self, size=(40, 20), color=RED):
         path = str(self.dir / f"{size[0]}x{size[1]}.png")
         Image.new("RGB", size, color).save(path)
+        thumbnail_cache.load(path, collage_workspace.THUMB_MAX)
         self.addCleanup(thumbnail_cache.invalidate, path)
         return path
 

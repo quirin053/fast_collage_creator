@@ -10,14 +10,16 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent, QMimeData, QPoint, QSize, Qt, QUrl, QSettings, QStandardPaths,
+    Signal,
 )
-from PySide6.QtGui import QDrag, QPainter, QPixmap
+from PySide6.QtGui import QColor, QContextMenuEvent, QDrag, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QListWidgetItem, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from utils.image_utils import SUPPORTED_EXTENSIONS, thumbnail_cache
+from utils.thumbnail_loader import thumbnail_loader
 
 THUMB = 96  # pixel size for collection thumbnails
 _SETTINGS_KEY = "file_explorer/last_path"  # keep existing key for continuity
@@ -25,6 +27,9 @@ _SETTINGS_KEY = "file_explorer/last_path"  # keep existing key for continuity
 
 class CollectionPanel(QWidget):
     """Staging area for images to be used in the collage."""
+
+    # Paths of the images to insert as floating objects
+    insert_floating_requested = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -64,6 +69,8 @@ class CollectionPanel(QWidget):
         self._hint = hint
 
         self._list = _CollectionList()
+        self._list.insert_floating_requested.connect(
+            self.insert_floating_requested)
         self._list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._list.model().rowsInserted.connect(self._update_hint)
@@ -103,20 +110,7 @@ class CollectionPanel(QWidget):
 
     def add_image(self, path: str) -> None:
         """Add an image path to the collection if not already present."""
-        p = Path(path)
-        if p.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            return
-        # Prevent duplicates
-        for i in range(self._list.count()):
-            if self._list.item(i).data(Qt.ItemDataRole.UserRole) == str(p):
-                return
-        item = QListWidgetItem(p.name)
-        item.setData(Qt.ItemDataRole.UserRole, str(p))
-        pixmap = thumbnail_cache.load(str(p), THUMB)
-        if pixmap:
-            item.setIcon(pixmap)           # QPixmap is accepted as QIcon
-        item.setToolTip(str(p))
-        self._list.addItem(item)
+        self._list.add_path(path)
 
     def _add_images_via_picker(self) -> None:
         ext_list = " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))
@@ -154,6 +148,8 @@ class CollectionPanel(QWidget):
 class _CollectionList(QListWidget):
     """List widget that accepts URL drops and starts image URL drags."""
 
+    insert_floating_requested = Signal(list)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setViewMode(QListWidget.ViewMode.IconMode)
@@ -169,6 +165,10 @@ class _CollectionList(QListWidget):
             QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSpacing(4)
         self.setWordWrap(True)
+        # Shown until the thumbnail has been loaded in the background
+        self._placeholder = QPixmap(THUMB, THUMB)
+        self._placeholder.fill(QColor("#4a4a4a"))
+        thumbnail_loader.ready.connect(self._on_thumbnail_ready)
         # Install event filter on viewport to intercept external URL drops
         self.viewport().setAcceptDrops(True)
         self.viewport().installEventFilter(self)
@@ -187,17 +187,18 @@ class _CollectionList(QListWidget):
             if t == QEvent.Type.Drop and event.mimeData().hasUrls():
                 for url in event.mimeData().urls():
                     if url.isLocalFile():
-                        self._add_path(url.toLocalFile())
+                        self.add_path(url.toLocalFile())
                 event.acceptProposedAction()
                 return True
         return super().eventFilter(obj, event)
 
-    def _add_path(self, path: str) -> None:
+    def add_path(self, path: str) -> None:
+        """Add an image, or all images of a folder, without duplicates."""
         p = Path(path)
         if p.is_dir():
             for child in sorted(p.iterdir()):
                 if child.suffix.lower() in SUPPORTED_EXTENSIONS:
-                    self._add_path(str(child))
+                    self.add_path(str(child))
             return
         if p.suffix.lower() not in SUPPORTED_EXTENSIONS:
             return
@@ -206,11 +207,35 @@ class _CollectionList(QListWidget):
                 return
         item = QListWidgetItem(p.name)
         item.setData(Qt.ItemDataRole.UserRole, str(p))
-        px = thumbnail_cache.load(str(p), THUMB)
-        if px:
-            item.setIcon(px)
+        item.setIcon(thumbnail_loader.request(str(p), THUMB) or self._placeholder)
         item.setToolTip(str(p))
         self.addItem(item)
+
+    def _on_thumbnail_ready(self, path: str, size: int) -> None:
+        if size != THUMB:
+            return
+        pixmap = thumbnail_cache.get(path, THUMB)
+        if pixmap is None:
+            return
+        for i in range(self.count()):
+            if self.item(i).data(Qt.ItemDataRole.UserRole) == path:
+                self.item(i).setIcon(pixmap)
+                return
+
+    # -- Context menu --------------------------------------------------
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        item = self.itemAt(event.pos())
+        if item is None:
+            return
+        if not item.isSelected():
+            self.clearSelection()
+            item.setSelected(True)
+        menu = QMenu(self)
+        insert_act = menu.addAction("Insert as Floating Image")
+        if menu.exec(event.globalPos()) == insert_act:
+            self.insert_floating_requested.emit(
+                [i.data(Qt.ItemDataRole.UserRole) for i in self.selectedItems()])
 
     # -- Start drag with URLs ------------------------------------------
 
@@ -228,7 +253,7 @@ class _CollectionList(QListWidget):
         # Use thumbnail as drag pixmap
         if items:
             path = items[0].data(Qt.ItemDataRole.UserRole)
-            px = thumbnail_cache.load(path, THUMB)
+            px = thumbnail_cache.get(path, THUMB)
             drag = QDrag(self)
             drag.setMimeData(mime)
             if px:
