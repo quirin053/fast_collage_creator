@@ -104,6 +104,9 @@ class CollageWorkspace(QWidget):
         self._panning_cell: Optional[str] = None  # leaf node_id
         self._pan_start_mouse: QPoint = QPoint()
         self._pan_start_value: tuple[float, float] = (0.0, 0.0)
+        self._floating_drag_id: Optional[str] = None
+        self._floating_drag_start: QPoint = QPoint()
+        self._floating_start_value: tuple[float, float] = (0.0, 0.0)
 
         # Hover state
         self._hovered_border: Optional[BorderInfo] = None
@@ -158,6 +161,7 @@ class CollageWorkspace(QWidget):
                 "height":    self._settings.height,
                 "gap_px":    self._settings.gap_px,
                 "background": self._settings.background.name(),
+                "free_float": self._settings.free_float,
             },
             "tree": node_to_dict(self._root),
         }
@@ -182,6 +186,7 @@ class CollageWorkspace(QWidget):
             self._settings.set_aspect(w // g, h // g)
         self._settings.gap_px = s.get("gap_px", 0)
         self._settings.background = QColor(s.get("background", "#ffffff"))
+        self._settings.free_float = s.get("free_float", False)
         self._root = node_from_dict(data["tree"])
         self._invalidate_layout()
         self.tree_changed.emit()
@@ -288,7 +293,8 @@ class CollageWorkspace(QWidget):
             # Image
             leaf = self._get_leaf(cell.node_id)
             if leaf and leaf.image:
-                self._draw_image(painter, leaf.image, cell_rect)
+                if not self._is_floating(leaf.image):
+                    self._draw_image(painter, leaf.image, cell_rect)
             else:
                 # Empty placeholder
                 pen = QPen(QColor("#888888"))
@@ -347,12 +353,79 @@ class CollageWorkspace(QWidget):
             else:
                 painter.drawLine(r.left(), p, r.right(), p)
 
+        # Floating images are always above the grid and its borders.
+        for leaf in self._ordered_float_leaves():
+            self._draw_floating_image(painter, leaf, canvas)
+
         # -- Canvas border
         pen = QPen(QColor("#222222"), 1)
         painter.setPen(pen)
         painter.drawRect(canvas)
 
         painter.end()
+
+    def _is_floating(self, image: ImageState) -> bool:
+        return self._settings.free_float or image.free_float
+
+    def _ordered_float_leaves(self) -> list[LeafNode]:
+        leaves = [
+            leaf for leaf in all_leaves(self._root)
+            if leaf.image is not None and self._is_floating(leaf.image)
+        ]
+        return sorted(leaves, key=lambda leaf: leaf.image.layer)
+
+    def _floating_rect(
+        self, leaf: LeafNode, canvas: QRect,
+    ) -> Optional[QRectF]:
+        if leaf.image is None:
+            return None
+        pixmap = thumbnail_cache.load(leaf.image.path, THUMB_MAX)
+        if pixmap is None or pixmap.isNull():
+            return None
+        img_w, img_h = pixmap.width(), pixmap.height()
+        if leaf.image.rotation in (90, 270):
+            img_w, img_h = img_h, img_w
+
+        cell = next(
+            (cell for cell in self._cells if cell.node_id == leaf.id), None)
+        if leaf.image.float_x is None or leaf.image.float_y is None:
+            center_x = cell.rect.center().x() if cell else canvas.center().x()
+            center_y = cell.rect.center().y() if cell else canvas.center().y()
+        else:
+            center_x = canvas.left() + leaf.image.float_x * canvas.width()
+            center_y = canvas.top() + leaf.image.float_y * canvas.height()
+
+        fit_scale = min(
+            canvas.width() * 0.28 / max(img_w, 1),
+            canvas.height() * 0.28 / max(img_h, 1),
+        )
+        scale = fit_scale * leaf.image.zoom
+        width, height = img_w * scale, img_h * scale
+        return QRectF(center_x - width / 2, center_y - height / 2, width, height)
+
+    def _draw_floating_image(
+        self, painter: QPainter, leaf: LeafNode, canvas: QRect,
+    ) -> None:
+        if leaf.image is None:
+            return
+        pixmap = thumbnail_cache.load(leaf.image.path, THUMB_MAX)
+        target = self._floating_rect(leaf, canvas)
+        if pixmap is None or pixmap.isNull() or target is None:
+            return
+        painter.save()
+        painter.setClipRect(canvas)
+        if leaf.image.rotation:
+            painter.translate(target.center())
+            painter.rotate(leaf.image.rotation)
+            source_width, source_height = target.width(), target.height()
+            if leaf.image.rotation in (90, 270):
+                source_width, source_height = source_height, source_width
+            centered = QRectF(-source_width / 2, -source_height / 2,
+                              source_width, source_height)
+            painter.drawPixmap(centered, pixmap, QRectF(pixmap.rect()))
+        else:
+            painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+        painter.restore()
 
     def _draw_image(self, painter: QPainter,
                     img_state: ImageState, rect: QRect) -> None:
@@ -405,6 +478,24 @@ class CollageWorkspace(QWidget):
         pos = event.position().toPoint()
 
         if event.button() == Qt.MouseButton.LeftButton:
+            floating = self._floating_image_at(pos)
+            if floating is not None:
+                leaf, _ = floating
+                self._floating_drag_id = leaf.id
+                self._floating_drag_start = pos
+                if leaf.image.float_x is None or leaf.image.float_y is None:
+                    canvas = self._canvas_rect()
+                    cell = next((c for c in self._cells if c.node_id == leaf.id), None)
+                    center = cell.rect.center() if cell else canvas.center()
+                    self._floating_start_value = (
+                        (center.x() - canvas.left()) / max(canvas.width(), 1),
+                        (center.y() - canvas.top()) / max(canvas.height(), 1),
+                    )
+                else:
+                    self._floating_start_value = (
+                        leaf.image.float_x, leaf.image.float_y)
+                self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+                return
             # Try to hit a border first
             border = self._border_at(pos)
             if border is not None:
@@ -431,6 +522,9 @@ class CollageWorkspace(QWidget):
 
         if self._panning_cell is not None:
             self._update_pan(pos)
+            return
+        if self._floating_drag_id is not None:
+            self._update_floating_drag(pos)
             return
 
         # Update hover
@@ -459,13 +553,18 @@ class CollageWorkspace(QWidget):
                 self._push_undo()
                 self._panning_cell = None
                 self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+            if self._floating_drag_id is not None:
+                self._update_floating_drag(event.position().toPoint())
+                self._push_undo()
+                self._floating_drag_id = None
+                self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         pos = event.position().toPoint()
         cell = self._cell_at(pos)
-        if cell is None:
-            return
-        leaf = self._get_leaf(cell.node_id)
+        floating = self._floating_image_at(pos)
+        leaf = floating[0] if floating else (
+            self._get_leaf(cell.node_id) if cell else None)
         if leaf is None or leaf.image is None:
             return
 
@@ -475,7 +574,14 @@ class CollageWorkspace(QWidget):
 
         new_image = copy.copy(leaf.image)
         new_image.zoom = new_zoom
+        if self._is_floating(new_image):
+            self._push_undo()
+            self._root = update_leaf_image(self._root, leaf.id, new_image)
+            self._invalidate_layout()
+            return
         # Re-clamp pan for the new zoom level
+        if cell is None:
+            return
         cw = max(cell.rect.width(), 1)
         ch = max(cell.rect.height(), 1)
         new_image.pan_x, new_image.pan_y = _clamp_pan(
@@ -501,9 +607,9 @@ class CollageWorkspace(QWidget):
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
         pos = event.pos()
         cell = self._cell_at(pos)
-        if cell is None:
-            return
-        leaf = self._get_leaf(cell.node_id)
+        floating = self._floating_image_at(pos)
+        leaf = floating[0] if floating else (
+            self._get_leaf(cell.node_id) if cell else None)
         if leaf is None:
             return
 
@@ -529,6 +635,16 @@ class CollageWorkspace(QWidget):
         rotate_ccw.setEnabled(leaf.image is not None)
         fit_act = menu.addAction("Reset Pan / Zoom")
         fit_act.setEnabled(leaf.image is not None)
+        free_float_act = menu.addAction("Free Float")
+        free_float_act.setCheckable(True)
+        free_float_act.setChecked(bool(leaf.image and leaf.image.free_float))
+        free_float_act.setEnabled(leaf.image is not None)
+        front_act = menu.addAction("Bring to Front")
+        front_act.setEnabled(
+            leaf.image is not None and self._is_floating(leaf.image))
+        back_act = menu.addAction("Send to Back")
+        back_act.setEnabled(
+            leaf.image is not None and self._is_floating(leaf.image))
 
         chosen = menu.exec(event.globalPos())
         if chosen is None:
@@ -562,6 +678,28 @@ class CollageWorkspace(QWidget):
         elif chosen == fit_act and leaf.image:
             img = copy.copy(leaf.image)
             img.pan_x, img.pan_y, img.zoom = 0.0, 0.0, 1.0
+            self._root = update_leaf_image(self._root, leaf.id, img)
+        elif chosen == free_float_act and leaf.image:
+            img = copy.copy(leaf.image)
+            img.free_float = not img.free_float
+            if img.free_float and (img.float_x is None or img.float_y is None):
+                canvas = self._canvas_rect()
+                cell_info = next(
+                    (c for c in self._cells if c.node_id == leaf.id), None)
+                center = cell_info.rect.center() if cell_info else canvas.center()
+                img.float_x = (center.x() - canvas.left()) / max(canvas.width(), 1)
+                img.float_y = (center.y() - canvas.top()) / max(canvas.height(), 1)
+            self._root = update_leaf_image(self._root, leaf.id, img)
+        elif chosen in (front_act, back_act) and leaf.image:
+            images = [
+                ln.image for ln in all_leaves(self._root)
+                if ln.image and self._is_floating(ln.image)
+            ]
+            img = copy.copy(leaf.image)
+            if chosen == front_act:
+                img.layer = max((i.layer for i in images), default=0) + 1
+            else:
+                img.layer = min((i.layer for i in images), default=0) - 1
             self._root = update_leaf_image(self._root, leaf.id, img)
 
         self._invalidate_layout()
@@ -744,15 +882,18 @@ class CollageWorkspace(QWidget):
     # ===================================================================
 
     def _update_hover(self, pos: QPoint) -> None:
+        floating = self._floating_image_at(pos)
         border = self._border_at(pos)
         old_border = self._hovered_border
-        self._hovered_border = border
+        self._hovered_border = None if floating else border
 
         cell = self._cell_at(pos)
         old_cell = self._hovered_cell
         self._hovered_cell = cell.node_id if cell else None
 
-        if border is not None:
+        if floating is not None:
+            self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        elif border is not None:
             if border.direction == SplitDirection.HORIZONTAL:
                 self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
             else:
@@ -766,7 +907,7 @@ class CollageWorkspace(QWidget):
         else:
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
 
-        if old_border != border or old_cell != self._hovered_cell:
+        if old_border != self._hovered_border or old_cell != self._hovered_cell:
             self.update()
 
     # ===================================================================
@@ -803,6 +944,37 @@ class CollageWorkspace(QWidget):
         new_image.pan_x = new_pan_x
         new_image.pan_y = new_pan_y
         self._root = update_leaf_image(self._root, leaf.id, new_image)
+        self._invalidate_layout()
+
+    def _floating_image_at(
+        self, pos: QPoint,
+    ) -> Optional[tuple[LeafNode, QRectF]]:
+        if not self._cells:
+            self._compute_layout()
+        canvas = self._canvas_rect()
+        for leaf in reversed(self._ordered_float_leaves()):
+            rect = self._floating_rect(leaf, canvas)
+            if rect is not None and rect.contains(QPointF(pos)):
+                return leaf, rect
+        return None
+
+    def _update_floating_drag(self, pos: QPoint) -> None:
+        if self._floating_drag_id is None:
+            return
+        leaf = self._get_leaf(self._floating_drag_id)
+        if leaf is None or leaf.image is None:
+            return
+        canvas = self._canvas_rect()
+        image = copy.copy(leaf.image)
+        image.float_x = self._floating_start_value[0] + (
+            pos.x() - self._floating_drag_start.x()
+        ) / max(canvas.width(), 1)
+        image.float_y = self._floating_start_value[1] + (
+            pos.y() - self._floating_drag_start.y()
+        ) / max(canvas.height(), 1)
+        image.float_x = max(0.0, min(1.0, image.float_x))
+        image.float_y = max(0.0, min(1.0, image.float_y))
+        self._root = update_leaf_image(self._root, leaf.id, image)
         self._invalidate_layout()
 
     # ===================================================================
@@ -942,6 +1114,12 @@ class CollageWorkspace(QWidget):
                         "RGB", (r.width(), r.height()), (80, 80, 80))
                     out.paste(region, (r.left(), r.top()))
                 continue
+            if self._is_floating(leaf.image):
+                if not transparent:
+                    region = PILImage.new(
+                        "RGB", (r.width(), r.height()), (80, 80, 80))
+                    out.paste(region, (r.left(), r.top()))
+                continue
 
             try:
                 from PIL import Image, ImageOps
@@ -978,6 +1156,53 @@ class CollageWorkspace(QWidget):
                     out.paste(crop, (dst_x, dst_y), mask=crop.split()[3])
                 else:
                     out.paste(crop, (dst_x, dst_y))
+
+        for leaf in self._ordered_float_leaves():
+            if leaf.image is None:
+                continue
+            try:
+                from PIL import Image, ImageOps
+                img = Image.open(leaf.image.path)
+                img = ImageOps.exif_transpose(img)
+                if leaf.image.rotation:
+                    img = img.rotate(-leaf.image.rotation, expand=True)
+                img = img.convert("RGBA")
+            except Exception as exc:
+                print(f"[export] cannot open {leaf.image.path}: {exc}")
+                continue
+
+            iw, ih = img.size
+            scale = min(W * 0.28 / max(iw, 1), H * 0.28 / max(ih, 1))
+            scale *= leaf.image.zoom
+            new_iw = max(1, int(iw * scale))
+            new_ih = max(1, int(ih * scale))
+            img = img.resize((new_iw, new_ih), PILImage.LANCZOS)
+
+            cell = next((c for c in cells if c.node_id == leaf.id), None)
+            if leaf.image.float_x is None or leaf.image.float_y is None:
+                center_x = cell.rect.center().x() if cell else W / 2
+                center_y = cell.rect.center().y() if cell else H / 2
+            else:
+                center_x = leaf.image.float_x * W
+                center_y = leaf.image.float_y * H
+            left = int(center_x - new_iw / 2)
+            top = int(center_y - new_ih / 2)
+
+            src_left = max(0, -left)
+            src_top = max(0, -top)
+            dst_left = max(0, left)
+            dst_top = max(0, top)
+            visible_w = min(new_iw - src_left, W - dst_left)
+            visible_h = min(new_ih - src_top, H - dst_top)
+            if visible_w <= 0 or visible_h <= 0:
+                continue
+            crop = img.crop((
+                src_left, src_top, src_left + visible_w, src_top + visible_h,
+            ))
+            if transparent:
+                out.alpha_composite(crop, (dst_left, dst_top))
+            else:
+                out.paste(crop, (dst_left, dst_top), mask=crop.getchannel("A"))
 
         return out
 
