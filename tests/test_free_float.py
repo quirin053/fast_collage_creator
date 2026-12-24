@@ -26,7 +26,7 @@ RED = (255, 0, 0)
 BLUE = (0, 0, 255)
 WHITE = (255, 255, 255)
 EMPTY = (0, 0, 0, 0)
-INSERT = "Als frei schwebend einfügen"
+INSERT = "Insert as Floating Image"
 
 
 class FreeFloatTests(unittest.TestCase):

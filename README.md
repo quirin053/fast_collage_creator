@@ -19,7 +19,7 @@ Floating images are independent of the grid. Their former cell becomes empty and
 can take a new image.
 
 - Right-click an image in a cell and enable **Free Float**, or right-click images
-  in the collection and choose **Als frei schwebend einfügen**.
+  in the collection and choose **Insert as Floating Image**.
 - Drag to move, scroll to resize. The context menu also offers the stacking order,
   rotation and removal.
 - If a gap is set, floating images have a frame of the same width. Turn it off per

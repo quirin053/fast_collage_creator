@@ -232,7 +232,7 @@ class _CollectionList(QListWidget):
             self.clearSelection()
             item.setSelected(True)
         menu = QMenu(self)
-        insert_act = menu.addAction("Als frei schwebend einfügen")
+        insert_act = menu.addAction("Insert as Floating Image")
         if menu.exec(event.globalPos()) == insert_act:
             self.insert_floating_requested.emit(
                 [i.data(Qt.ItemDataRole.UserRole) for i in self.selectedItems()])
