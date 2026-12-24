@@ -10,11 +10,12 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent, QMimeData, QPoint, QSize, Qt, QUrl, QSettings, QStandardPaths,
+    Signal,
 )
-from PySide6.QtGui import QColor, QDrag, QPixmap
+from PySide6.QtGui import QColor, QContextMenuEvent, QDrag, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QListWidgetItem, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from utils.image_utils import SUPPORTED_EXTENSIONS, thumbnail_cache
@@ -26,6 +27,9 @@ _SETTINGS_KEY = "file_explorer/last_path"  # keep existing key for continuity
 
 class CollectionPanel(QWidget):
     """Staging area for images to be used in the collage."""
+
+    # Paths of the images to insert as floating objects
+    insert_floating_requested = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -65,6 +69,8 @@ class CollectionPanel(QWidget):
         self._hint = hint
 
         self._list = _CollectionList()
+        self._list.insert_floating_requested.connect(
+            self.insert_floating_requested)
         self._list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._list.model().rowsInserted.connect(self._update_hint)
@@ -142,6 +148,8 @@ class CollectionPanel(QWidget):
 class _CollectionList(QListWidget):
     """List widget that accepts URL drops and starts image URL drags."""
 
+    insert_floating_requested = Signal(list)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setViewMode(QListWidget.ViewMode.IconMode)
@@ -213,6 +221,21 @@ class _CollectionList(QListWidget):
             if self.item(i).data(Qt.ItemDataRole.UserRole) == path:
                 self.item(i).setIcon(pixmap)
                 return
+
+    # -- Context menu --------------------------------------------------
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        item = self.itemAt(event.pos())
+        if item is None:
+            return
+        if not item.isSelected():
+            self.clearSelection()
+            item.setSelected(True)
+        menu = QMenu(self)
+        insert_act = menu.addAction("Als frei schwebend einfügen")
+        if menu.exec(event.globalPos()) == insert_act:
+            self.insert_floating_requested.emit(
+                [i.data(Qt.ItemDataRole.UserRole) for i in self.selectedItems()])
 
     # -- Start drag with URLs ------------------------------------------
 

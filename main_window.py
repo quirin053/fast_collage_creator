@@ -91,6 +91,9 @@ class MainWindow(QMainWindow):
         sb.undo_requested.connect(self._workspace.undo)
         sb.redo_requested.connect(self._workspace.redo)
 
+        self._collection.insert_floating_requested.connect(
+            self._workspace.add_floating)
+
         for keys, action in (
             ("Ctrl+S", self._save),
             ("Ctrl+Shift+S", self._save_as),

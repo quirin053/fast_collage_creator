@@ -21,7 +21,7 @@ class SplitDirection(Enum):
 
 @dataclass
 class ImageState:
-    """Stores image placement in a grid cell or as a floating canvas layer."""
+    """Stores image placement within a cell."""
     path: str
     # Pan in *normalised* cell coordinates (fraction of cell size).
     # (0, 0) centres the image.
@@ -31,11 +31,6 @@ class ImageState:
     zoom: float = 1.0
     # Rotation in degrees (0, 90, 180, 270)
     rotation: int = 0
-    # Free-float position as fractions of the canvas size.
-    float_x: Optional[float] = None
-    float_y: Optional[float] = None
-    free_float: bool = False
-    layer: int = 0
 
 
 @dataclass
@@ -167,10 +162,6 @@ def node_to_dict(node: Node) -> dict:
                 "pan_y": node.image.pan_y,
                 "zoom": node.image.zoom,
                 "rotation": node.image.rotation,
-                "float_x": node.image.float_x,
-                "float_y": node.image.float_y,
-                "free_float": node.image.free_float,
-                "layer": node.image.layer,
             }
         return {"type": "leaf", "id": node.id, "image": img}
     return {
@@ -194,10 +185,6 @@ def node_from_dict(d: dict) -> Node:
                 pan_y=i.get("pan_y", 0.0),
                 zoom=i.get("zoom", 1.0),
                 rotation=i.get("rotation", 0),
-                float_x=i.get("float_x"),
-                float_y=i.get("float_y"),
-                free_float=i.get("free_float", False),
-                layer=i.get("layer", 0),
             )
         return LeafNode(id=d["id"], image=img)
     return SplitNode(

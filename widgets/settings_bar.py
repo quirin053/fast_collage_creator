@@ -161,7 +161,8 @@ class SettingsBar(QWidget):
 
         self._free_float_check = QCheckBox("Free Float (all)")
         self._free_float_check.setToolTip(
-            "Allow every image to float above the grid"
+            "Turn all images into floating ones and drop new images freely.\n"
+            "Unchecking returns them to their former cells if these are empty."
         )
         self._free_float_check.toggled.connect(self._on_change)
         layout.addWidget(self._free_float_check)
