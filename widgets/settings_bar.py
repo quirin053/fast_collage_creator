@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QHBoxLayout, QLabel,
+    QCheckBox, QColorDialog, QComboBox, QHBoxLayout, QLabel,
     QPushButton, QSpinBox, QToolButton, QWidget,
 )
 
@@ -69,6 +69,7 @@ class CanvasSettings:
     border_width_ui: int = 4
     # transparent_bg kept for backward compat with save/load
     transparent_bg: bool = False
+    free_float: bool = False
 
     def __post_init__(self):
         if self.background is None:
@@ -158,6 +159,13 @@ class SettingsBar(QWidget):
         self._bg_btn.clicked.connect(self._pick_bg)
         layout.addWidget(self._bg_btn)
 
+        self._free_float_check = QCheckBox("Free Float (all)")
+        self._free_float_check.setToolTip(
+            "Allow every image to float above the grid"
+        )
+        self._free_float_check.toggled.connect(self._on_change)
+        layout.addWidget(self._free_float_check)
+
         layout.addStretch()
 
         # ---- Undo / Redo ------------------------------------------
@@ -239,6 +247,7 @@ class SettingsBar(QWidget):
         if self._building:
             return
         self._settings.gap_px = self._gap_spin.value()
+        self._settings.free_float = self._free_float_check.isChecked()
         self.settings_changed.emit(self._settings)
 
     def _pick_bg(self) -> None:
@@ -280,9 +289,11 @@ class SettingsBar(QWidget):
                 self._set_custom_visible(True)
 
             self._gap_spin.setValue(cs.gap_px)
+            self._free_float_check.setChecked(cs.free_float)
             self._settings.aspect_w = cs.aspect_w
             self._settings.aspect_h = cs.aspect_h
             self._settings.gap_px   = cs.gap_px
+            self._settings.free_float = cs.free_float
             self._settings.background = cs.background
             self._update_bg_btn()
         finally:
