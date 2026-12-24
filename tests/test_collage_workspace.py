@@ -170,11 +170,11 @@ class CollageWorkspaceTests(unittest.TestCase):
         workspace.dropEvent(event)
 
         self.assertTrue(event.accepted)
-        self.assertEqual(all_leaves(workspace._root)[0].image.path, path)
+        self.assertEqual(Path(all_leaves(workspace._root)[0].image.path), Path(path))
         workspace.undo()
         self.assertIsNone(all_leaves(workspace._root)[0].image)
         workspace.redo()
-        self.assertEqual(all_leaves(workspace._root)[0].image.path, path)
+        self.assertEqual(Path(all_leaves(workspace._root)[0].image.path), Path(path))
 
     def test_zoom_is_undoable_and_redoable(self):
         path = self._image_path((255, 0, 0, 255))
