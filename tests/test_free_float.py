@@ -34,6 +34,7 @@ class FreeFloatTests(unittest.TestCase):
     def _image(self, name, color):
         path = str(self.dir / name)
         Image.new("RGB", (30, 20), color).save(path)
+        thumbnail_cache.load(path, collage_workspace.THUMB_MAX)
         self.addCleanup(thumbnail_cache.invalidate, path)
         return path
 

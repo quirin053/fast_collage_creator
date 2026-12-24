@@ -11,6 +11,7 @@ Fast Collage Creator is a Python application for quickly generating image collag
 - Free-float images globally or per image; drag to position and use the mouse wheel to resize
 - Adjust floating image layers; the grid always remains behind them
 - to split a border hold shift while dragging
+- Shortcuts: Ctrl+S save, Ctrl+Shift+S save as, Ctrl+O load, Ctrl+Z / Ctrl+Y undo / redo
 
 Enable **Free Float (all)** in the settings bar to float every image. To mix
 grid images with foreground subjects, right-click an image and enable **Free

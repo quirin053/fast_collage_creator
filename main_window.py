@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSettings
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog, QMainWindow, QMessageBox,
     QSplitter, QVBoxLayout, QWidget,
@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
         self._last_export_params: dict | None = None
         self._build_ui()
         self._connect_signals()
+        self._saved_state = self._project_state()
 
     # ------------------------------------------------------------------
 
@@ -90,6 +91,13 @@ class MainWindow(QMainWindow):
         sb.undo_requested.connect(self._workspace.undo)
         sb.redo_requested.connect(self._workspace.redo)
 
+        for keys, action in (
+            ("Ctrl+S", self._save),
+            ("Ctrl+Shift+S", self._save_as),
+            ("Ctrl+O", self._load),
+        ):
+            QShortcut(QKeySequence(keys), self).activated.connect(action)
+
         # Apply initial settings
         self._workspace.apply_settings(self._settings_bar.settings())
 
@@ -97,27 +105,55 @@ class MainWindow(QMainWindow):
     # Save / Load / Export
     # ------------------------------------------------------------------
 
-    def _save(self) -> None:
-        if self._project_path:
-            self._write_project(self._project_path)
-        else:
-            self._save_as()
+    def _project_state(self) -> dict:
+        """The parts of the project whose changes the user wants to keep."""
+        return {
+            **self._workspace.save_project(),
+            "collection": self._collection.paths(),
+        }
 
-    def _save_as(self) -> None:
+    def _confirm_discard(self) -> bool:
+        """Offer to save unsaved changes. Returns False to stay in the project."""
+        if self._project_state() == self._saved_state:
+            return True
+        buttons = QMessageBox.StandardButton
+        choice = QMessageBox.question(
+            self, "Unsaved Changes",
+            "The project has unsaved changes. Do you want to save them?",
+            buttons.Save | buttons.Discard | buttons.Cancel,
+            buttons.Save,
+        )
+        if choice == buttons.Save:
+            return self._save()
+        return choice == buttons.Discard
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._confirm_discard():
+            event.accept()
+        else:
+            event.ignore()
+
+    def _save(self) -> bool:
+        """Save the project. Returns False if cancelled or failed."""
+        if self._project_path:
+            return self._write_project(self._project_path)
+        return self._save_as()
+
+    def _save_as(self) -> bool:
         start_dir = self._project_start_dir()
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Project As", start_dir,
             "Collage Project (*.collage);;All Files (*)"
         )
         if not path:
-            return
-        self._write_project(path)
+            return False
+        return self._write_project(path)
 
-    def _write_project(self, path: str) -> None:
-        data = self._workspace.save_project()
+    def _write_project(self, path: str) -> bool:
+        state = self._project_state()
+        data = dict(state)
         # Persist the last used picker path alongside the project
         data["basepath"] = self._collection.last_path()
-        data["collection"] = self._collection.paths()
         if self._last_export_params:
             data["export_settings"] = self._last_export_params
         try:
@@ -127,10 +163,15 @@ class MainWindow(QMainWindow):
             self._project_dir = str(Path(path).parent)
             self._record_project_dir(self._project_dir)
             self._update_title()
+            self._saved_state = state
+            return True
         except OSError as exc:
             QMessageBox.critical(self, "Save Failed", str(exc))
+            return False
 
     def _load(self) -> None:
+        if not self._confirm_discard():
+            return
         start_dir = self._project_start_dir()
         path, _ = QFileDialog.getOpenFileName(
             self, "Load Project", start_dir,
@@ -157,6 +198,7 @@ class MainWindow(QMainWindow):
             self._project_dir = str(Path(path).parent)
             self._record_project_dir(self._project_dir)
             self._update_title()
+            self._saved_state = self._project_state()
         except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
             QMessageBox.critical(self, "Load Failed", str(exc))
 

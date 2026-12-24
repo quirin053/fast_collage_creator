@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 
 from main_window import MainWindow
+from utils.thumbnail_loader import thumbnail_loader
 
 
 def main() -> None:
@@ -18,6 +19,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("Fast Collage Creator")
     app.setStyle("Fusion")
+    app.aboutToQuit.connect(thumbnail_loader.shutdown)
 
     # App icon
     base_dir = Path(__file__).resolve().parent

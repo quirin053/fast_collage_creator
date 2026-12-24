@@ -178,12 +178,15 @@ class SettingsBar(QWidget):
 
         # ---- Save / Load ------------------------------------------
         save_btn = QPushButton("💾 Save")
+        save_btn.setToolTip("Ctrl+S")
         save_btn.clicked.connect(self.save_requested)
         layout.addWidget(save_btn)
         save_as_btn = QPushButton("Save As")
+        save_as_btn.setToolTip("Ctrl+Shift+S")
         save_as_btn.clicked.connect(self.save_as_requested)
         layout.addWidget(save_as_btn)
         load_btn = QPushButton("📂 Load")
+        load_btn.setToolTip("Ctrl+O")
         load_btn.clicked.connect(self.load_requested)
         layout.addWidget(load_btn)
 

@@ -12,14 +12,12 @@ Responsibilities:
 from __future__ import annotations
 
 import copy
-import json
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import (
-    QPoint, QPointF, QRect, QRectF, Qt, QUrl, Signal,
+    QPoint, QPointF, QRect, QRectF, Qt, Signal,
 )
 from PySide6.QtGui import (
     QBrush, QColor, QContextMenuEvent, QCursor, QDragEnterEvent,
@@ -30,13 +28,14 @@ from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from models.bsp_tree import (
     ImageState, LeafNode, Node, SplitDirection, SplitNode,
-    all_leaves, all_splits, find_valid_crossing, find_node,
-    find_parent, make_default_tree,
+    all_leaves, find_valid_crossing, find_node,
+    make_default_tree,
     node_from_dict, node_to_dict,
     remove_leaf, rotate_split, split_leaf, try_merge_borders,
     update_leaf_image,
 )
 from utils.image_utils import resize_visible, thumbnail_cache
+from utils.thumbnail_loader import thumbnail_loader
 from widgets.settings_bar import CanvasSettings
 
 # -----------------------------------------------------------------------
@@ -126,6 +125,9 @@ class CollageWorkspace(QWidget):
 
         # Paths that could not be read during the last export_image() call
         self.export_errors: list[str] = []
+
+        # Repaint when a preview has been loaded in the background
+        thumbnail_loader.ready.connect(self._on_thumbnail_ready)
 
         # Background fill
         self.setAutoFillBackground(True)
@@ -381,6 +383,10 @@ class CollageWorkspace(QWidget):
 
         painter.end()
 
+    def _on_thumbnail_ready(self, _path: str, size: int) -> None:
+        if size == THUMB_MAX:
+            self.update()
+
     def _is_floating(self, image: ImageState) -> bool:
         return self._settings.free_float or image.free_float
 
@@ -396,7 +402,7 @@ class CollageWorkspace(QWidget):
     ) -> Optional[QRectF]:
         if leaf.image is None:
             return None
-        pixmap = thumbnail_cache.load(leaf.image.path, THUMB_MAX)
+        pixmap = thumbnail_loader.request(leaf.image.path, THUMB_MAX)
         if pixmap is None or pixmap.isNull():
             return None
         img_w, img_h = pixmap.width(), pixmap.height()
@@ -425,7 +431,7 @@ class CollageWorkspace(QWidget):
     ) -> None:
         if leaf.image is None:
             return
-        pixmap = thumbnail_cache.load(leaf.image.path, THUMB_MAX)
+        pixmap = thumbnail_loader.request(leaf.image.path, THUMB_MAX)
         target = self._floating_rect(leaf, canvas)
         if pixmap is None or pixmap.isNull() or target is None:
             return
@@ -446,9 +452,13 @@ class CollageWorkspace(QWidget):
 
     def _draw_image(self, painter: QPainter,
                     img_state: ImageState, rect: QRect) -> None:
-        pixmap: Optional[QPixmap] = thumbnail_cache.load(
+        pixmap: Optional[QPixmap] = thumbnail_loader.request(
             img_state.path, THUMB_MAX)
         if pixmap is None or pixmap.isNull():
+            failed = thumbnail_loader.has_failed(img_state.path, THUMB_MAX)
+            painter.setPen(QColor("#999999"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                             "Cannot read image" if failed else "Loading…")
             return
 
         painter.save()
