@@ -31,6 +31,12 @@ class _Action:
     def setEnabled(self, _enabled):
         pass
 
+    def setCheckable(self, _checkable):
+        pass
+
+    def setChecked(self, _checked):
+        pass
+
 
 class _Menu:
     chosen_text = "Split Left | Right"

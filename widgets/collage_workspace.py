@@ -573,9 +573,9 @@ class CollageWorkspace(QWidget):
         new_image = copy.copy(leaf.image)
         new_image.zoom = new_zoom
         if self._is_floating(new_image):
-            self._push_undo()
             self._root = update_leaf_image(self._root, leaf.id, new_image)
             self._invalidate_layout()
+            self._push_undo()
             return
         # Re-clamp pan for the new zoom level
         if cell is None:
@@ -677,6 +677,7 @@ class CollageWorkspace(QWidget):
         elif chosen == fit_act and leaf.image:
             img = copy.copy(leaf.image)
             img.pan_x, img.pan_y, img.zoom = 0.0, 0.0, 1.0
+            img.float_x = img.float_y = None    # back to the centre of its cell
             self._root = update_leaf_image(self._root, leaf.id, img)
         elif chosen == free_float_act and leaf.image:
             img = copy.copy(leaf.image)
@@ -1045,8 +1046,12 @@ class CollageWorkspace(QWidget):
         new_ids = {ln.id for ln in all_leaves(self._root)}
         fresh = new_ids - old_ids
         for new_id in fresh:
-            self._root = update_leaf_image(
-                self._root, new_id, copy.deepcopy(source_leaf.image))
+            image = copy.deepcopy(source_leaf.image)
+            if image.float_x is not None and image.float_y is not None:
+                # Shift the copy so it does not hide the original
+                image.float_x += -0.05 if image.float_x > 0.9 else 0.05
+                image.float_y += -0.05 if image.float_y > 0.9 else 0.05
+            self._root = update_leaf_image(self._root, new_id, image)
 
     # ===================================================================
     # Undo / redo
